@@ -786,9 +786,13 @@ async function performBulkDrop(draggedId, targetId, position){
 
     if(moved > 0){
       if(position === 'inside'){
-        // 結果が見えるよう移動先フォルダを展開しておく
-        settings.expandedFolders[String(targetId)] = true;
+        // 結果が見えるよう移動先フォルダを展開する（開くのはこの1つだけ）
         try{
+          const next = {};
+          const chain = await collectFolderChain(targetId);
+          for(const id of chain) next[id] = true;
+          next[String(targetId)] = true;
+          settings.expandedFolders = next;
           await chrome.storage.local.set({expandedFolders: settings.expandedFolders});
         }catch{}
       }
@@ -1008,23 +1012,28 @@ function createTreeNode(node){
     if(e.target.closest('.node-checkbox')) return;
     if(isFolder){
       const expanded = !!settings.expandedFolders[node.id];
-      if(expanded) delete settings.expandedFolders[node.id];
-      else settings.expandedFolders[node.id] = true;
-      row.classList.toggle('expanded', !expanded);
-      chrome.storage.local.set({expandedFolders: settings.expandedFolders}).catch(()=>{});
-      const childrenDiv = wrapper.querySelector(':scope > .children');
-      if(childrenDiv){
-        if(expanded){
-          childrenDiv.classList.add('collapsed');
-        }else{
-          if(childrenDiv.dataset.populated !== 'true'){
-            populateFolderChildren(childrenDiv, node.children);
+      if(expanded){
+        delete settings.expandedFolders[node.id];
+        chrome.storage.local.set({expandedFolders: settings.expandedFolders}).catch(()=>{});
+        refresh(false);
+      }else{
+        // 一度に開くフォルダは1つだけにする（先に開いていた他のフォルダは閉じる）。
+        // 階層が崩れて位置が変わらないよう、開いたフォルダとその祖先だけ展開状態を残す。
+        (async ()=>{
+          const next = {};
+          try{
+            const chain = await collectFolderChain(node.id);
+            for(const id of chain) next[id] = true;
+          }catch{
+            // 祖先を取得できない場合は見えなくなるので、既存の展開状態を維持する
+            Object.assign(next, settings.expandedFolders);
           }
-          childrenDiv.classList.remove('collapsed');
-        }
-      }
-      if(!expanded && node.id){
-        try{ chrome.storage.local.set({lastSelectedFolderId: node.id}).catch(()=>{}); }catch{}
+          next[String(node.id)] = true;
+          settings.expandedFolders = next;
+          settings.lastSelectedFolderId = node.id;
+          await chrome.storage.local.set({expandedFolders: next, lastSelectedFolderId: node.id}).catch(()=>{});
+          refresh(false);
+        })();
       }
     }else{
       // 通常クリック: 今開いているタブで開く
@@ -1302,17 +1311,49 @@ function isUsableFolderNode(node){
   return !!node && !node.url && node.unmodifiable !== 'managed';
 }
 
-// ノード配下にある、表示順で一番下のフォルダを返す（無ければ null）
-function findBottomMostFolder(node){
+// 表示上「一番下」に見えるフォルダを返す（無ければ null）。
+// 展開中のフォルダの中だけをたどるので、閉じているフォルダの中身は数えない。
+function findBottomVisibleFolder(node){
+  let cur = node;
   let bottom = null;
-  const walk = (n)=>{
-    for(const child of (n.children || [])){
-      if(!child.url) bottom = child;
-      if(child.children && child.children.length) walk(child);
+  while(cur){
+    let last = null;
+    for(const child of (cur.children || [])){
+      if(!child.url) last = child; // フォルダだけが対象
+    }
+    if(!last) break;
+    bottom = last;
+    if(!settings.expandedFolders[String(last.id)]) break; // 開いていなければそこが一番下
+    cur = last;
+  }
+  return bottom;
+}
+
+// 開いている（展開中の）フォルダのうち、最も深い階層にあるノードを返す（無ければ null）。
+// 親フォルダが閉じているノードは表示上「開いている」と言えないので、
+// 展開中のノードの下だけをたどって探す。
+// 同じ深さが複数あれば「最後に開いたフォルダ」を、それも同じなら
+// ツリー順（表示順）で一番下のものを選ぶ。
+function findDeepestOpenFolder(nodes){
+  const selectedId = settings.lastSelectedFolderId ? String(settings.lastSelectedFolderId) : null;
+  let best = null;
+  let bestDepth = -1;
+  let bestSelected = false;
+  const walk = (list, depth)=>{
+    for(const n of (list || [])){
+      if(!isUsableFolderNode(n)) continue;
+      if(!settings.expandedFolders[String(n.id)]) continue;
+      const selected = String(n.id) === selectedId;
+      if(depth > bestDepth || (depth === bestDepth && (selected || !bestSelected))){
+        best = n;
+        bestDepth = depth;
+        bestSelected = selected;
+      }
+      if(n.children && n.children.length) walk(n.children, depth + 1);
     }
   };
-  walk(node);
-  return bottom;
+  walk(nodes, 0);
+  return best;
 }
 
 function findNodeById(nodes, id){
@@ -1329,38 +1370,39 @@ function findNodeById(nodes, id){
   return hit;
 }
 
-// 新規フォルダの作成先を決める。
-// 1. 現在開いている（展開中の）フォルダがあれば → その中の一番下のフォルダの下
-//    （中にフォルダが無ければ、開いているフォルダ自身の直下）
+// 新規フォルダの作成先を決める。{ parentId, index } を返す（index が無ければ末尾に追加）。
+// 「一番下のフォルダの直下」は表示上そのフォルダの「すぐ下」に並ぶことなので、
+// 親はそのフォルダの親、位置はそのフォルダの1つ後ろになる。
+// 1. 開いている（展開中の）フォルダのうち最も深い階層のフォルダがあれば →
+//    その中の一番下のフォルダの下（中にフォルダが無ければ、開いているフォルダの末尾）
 // 2. 何も開いていなければ → 「その他のブックマーク」の中の一番下のフォルダの下
-// 3. ただし直前に作ったフォルダが作成先になる場合（連続して作成しているとき）は
-//    入れ子にせず、そのフォルダと同じ階層の末尾に並べる
-async function resolveNewFolderParentId(){
+// 3. ただし直前に作ったフォルダの中で作成する場合（連続して作成しているとき）は
+//    入れ子にせず、そのフォルダと同じ階層に並べる
+async function resolveNewFolderTarget(){
   let tree = null;
   try{ tree = (await chrome.bookmarks.getTree())[0] || null; }catch{}
   let parentId = null;
+  let index = undefined;
 
   if(tree){
-    const isExpanded = (id)=> !!settings.expandedFolders[String(id)];
-
-    // 現在開いているフォルダ（複数開いていれば最後に開いたもの、それが閉じていれば表示順で一番下のもの）
-    let openNode = isExpanded(settings.lastSelectedFolderId)
-      ? findNodeById(tree.children, settings.lastSelectedFolderId)
-      : null;
-    if(!openNode){
-      let bottom = null;
-      const walk = (nodes)=>{
-        for(const n of (nodes || [])){
-          if(!n.url && isExpanded(n.id)) bottom = n;
-          if(n.children && n.children.length) walk(n.children);
-        }
-      };
-      walk(tree.children);
-      openNode = bottom;
-    }
+    // 開いているフォルダのうち最も深い階層のもの（同じ深さなら最後に開いたもの→表示順で一番下）
+    const openNode = findDeepestOpenFolder(tree.children);
     if(isUsableFolderNode(openNode)){
-      const inner = findBottomMostFolder(openNode);
-      parentId = String(isUsableFolderNode(inner) ? inner.id : openNode.id);
+      const inner = findBottomVisibleFolder(openNode);
+      if(inner && inner.parentId !== undefined){
+        // 「一番下のフォルダ」の直下（＝そのフォルダのすぐ下）に並べる
+        const bottomParent = findNodeById(tree.children, inner.parentId);
+        if(isUsableFolderNode(bottomParent)){
+          parentId = String(inner.parentId);
+          if(typeof inner.index === 'number') index = inner.index + 1;
+        }else{
+          // 作成先に使えない場合は開いているフォルダの中に末尾で作成
+          parentId = String(openNode.id);
+        }
+      }else{
+        // 開いているフォルダに子フォルダが無い → そのフォルダの中に末尾で作成
+        parentId = String(openNode.id);
+      }
     }
 
     // 何も開いていない → 「その他のブックマーク」→「ブックマークバー」の中の一番下のフォルダ
@@ -1368,24 +1410,31 @@ async function resolveNewFolderParentId(){
       for(const rootId of ['2', '1']){
         const rootNode = findNodeById(tree.children, rootId);
         if(!isUsableFolderNode(rootNode)) continue;
-        const bottom = findBottomMostFolder(rootNode);
-        parentId = String(isUsableFolderNode(bottom) ? bottom.id : rootNode.id);
+        const bottom = findBottomVisibleFolder(rootNode);
+        if(isUsableFolderNode(bottom)){
+          parentId = String(bottom.parentId ?? rootNode.id);
+          if(typeof bottom.index === 'number') index = bottom.index + 1;
+        }else{
+          parentId = String(rootNode.id);
+        }
         break;
       }
     }
   }
-  if(!parentId) return '2';
+  if(!parentId) return { parentId: '2' };
 
   // 連続して作成している場合（作成先が直前に作ったフォルダの場合）は入れ子にせず、
-  // そのフォルダと同じ階層の末尾に並べる
+  // そのフォルダと同じ階層に並べる
   const lastCreatedId = settings.lastCreatedFolderId ? String(settings.lastCreatedFolderId) : null;
   if(lastCreatedId && lastCreatedId === String(parentId)){
     try{
-      const [bottom] = await chrome.bookmarks.get(lastCreatedId);
-      if(bottom && bottom.parentId && String(bottom.parentId) !== '0') return String(bottom.parentId);
+      const [last] = await chrome.bookmarks.get(lastCreatedId);
+      if(last && last.parentId && String(last.parentId) !== '0'){
+        return { parentId: String(last.parentId), index: typeof last.index === 'number' ? last.index + 1 : undefined };
+      }
     }catch{}
   }
-  return parentId;
+  return { parentId, index };
 }
 
 // 指定したフォルダから上へたどった祖先フォルダのID一覧を返す（rootは含めない）
@@ -1407,20 +1456,26 @@ async function collectFolderChain(id){
 async function showNewFolderDialog(){
   const name = await showDialog(i18n('createFolderTitle'), '', i18n('create'));
   if(!name) return;
-  const parentId = await resolveNewFolderParentId();
+  const target = await resolveNewFolderTarget();
   let created = null;
   try{
-    created = await chrome.bookmarks.create({parentId, title: name});
+    const props = {parentId: target.parentId, title: name};
+    // 「一番下のフォルダの直下」に作るため、位置を指定して作成する
+    if(typeof target.index === 'number') props.index = target.index;
+    created = await chrome.bookmarks.create(props);
   }catch(e){
     console.error('create folder failed', e);
     setOperationStatus('folderCreateFailed');
     return;
   }
-  // 作成したフォルダがすぐに見えるよう、祖先フォルダ・作成先・新規フォルダを展開しておく
+  // 作成したフォルダがすぐ見えるよう展開する。
+  // 一度に開くフォルダは1つなので、祖先・作成先・新規フォルダだけ展開状態を残す。
   try{
-    const chain = await collectFolderChain(parentId);
-    for(const id of chain) settings.expandedFolders[id] = true;
-    if(created?.id) settings.expandedFolders[created.id] = true;
+    const next = {};
+    const chain = await collectFolderChain(target.parentId);
+    for(const id of chain) next[id] = true;
+    if(created?.id) next[String(created.id)] = true;
+    settings.expandedFolders = next;
     settings.lastCreatedFolderId = created?.id || null;
     await chrome.storage.local.set({
       expandedFolders: settings.expandedFolders,
@@ -1634,11 +1689,13 @@ async function moveCheckedToFolder(destId){
   if(moved===0 && alreadyThere===0) return -1;
 
   if(moved>0){
-    // 結果が見えるよう移動先を展開しておく
+    // 結果が見えるよう移動先を展開する（開くのはこの1つだけ）
     try{
+      const next = {};
       const chain = await collectFolderChain(dest);
-      for(const id of chain) settings.expandedFolders[id] = true;
-      settings.expandedFolders[dest] = true;
+      for(const id of chain) next[id] = true;
+      next[String(dest)] = true;
+      settings.expandedFolders = next;
       settings.lastSelectedFolderId = dest;
       await chrome.storage.local.set({
         expandedFolders: settings.expandedFolders,
